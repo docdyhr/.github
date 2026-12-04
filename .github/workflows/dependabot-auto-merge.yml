@@ -124,6 +124,20 @@ jobs:
             exit 1
           fi
 
+      - name: Reset auto-merge
+        # An auto-merge request from an earlier run was enabled for an earlier
+        # head. It stays live on GitHub while this run classifies the new head,
+        # and GitHub can merge as soon as the checks pass. So drop it first; the
+        # Enable step below turns it back on if the new head qualifies. This also
+        # covers a run cancelled by this one, or a failed re-enable.
+        run: |
+          set -euo pipefail
+          on=$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')
+          if [ "$on" = true ]; then
+            gh pr merge --disable-auto "$PR_URL"
+            echo "Auto-merge from an earlier run disabled until this head is classified." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Fetch Dependabot metadata
         id: meta
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
@@ -255,9 +269,9 @@ jobs:
           gh pr view "$PR_URL" --json autoMergeRequest,state --jq '"state=\(.state) auto-merge=\(.autoMergeRequest.mergeMethod // "none")"'
 
       - name: Disable stale auto-merge
-        # A PR Dependabot updated to a bigger bump keeps auto-merge from an earlier
-        # run. Runs after a failed step too (e.g. fetch-metadata refusing a
-        # non-Dependabot commit), so an earlier enablement never survives an error.
+        # Backstop for Reset auto-merge: whatever enabled auto-merge in between,
+        # it does not survive a non-merge decision. Runs after a failed step too
+        # (e.g. fetch-metadata refusing a non-Dependabot commit).
         if: ${{ !cancelled() && (steps.classify.outputs.decision != 'merge' || steps.guard.outputs.ok != 'true') }}
         run: |
           set -euo pipefail
@@ -276,7 +290,9 @@ jobs:
           [ -n "$LABEL" ] || { echo "major-label is empty; not labelling."; exit 0; }
           enc=$(jq -rn --arg l "$LABEL" '$l|@uri')
           if ! gh api "repos/$GH_REPO/labels/$enc" --silent 2>/dev/null; then
-            gh label create "$LABEL" --color B60205 --description "Needs a human decision (e.g. a semver-major Dependabot update)"
+            # Another major PR's run may create it first; then the label exists and that's fine.
+            gh label create "$LABEL" --color B60205 --description "Needs a human decision (e.g. a semver-major Dependabot update)" \
+              || gh api "repos/$GH_REPO/labels/$enc" --silent
           fi
           gh pr edit "$PR_URL" --add-label "$LABEL"
 
