@@ -38,7 +38,7 @@ The reusable workflows stay at `v1` for one-off use. To bring a caller back, wri
 
 ## Orchestrator (this repo only)
 
-`claude-maintenance-orchestrator.yml` — Cross-repo scheduled maintenance. Runs directly from this repo (not a reusable workflow). Requires `GH_ORG_TOKEN` secret set in this repo's settings.
+`claude-maintenance-orchestrator.yml` — Cross-repo maintenance, manual dispatch only since 2026-12-04 (the nightly local health-guardian job replaced its Sunday/Monday schedule; the restore lines are in the workflow header). Runs directly from this repo (not a reusable workflow). Requires `GH_ORG_TOKEN` secret set in this repo's settings.
 
 | Schedule (UTC) | Task |
 |---|---|
