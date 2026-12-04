@@ -6,9 +6,14 @@
 # repos using the GH_ORG_TOKEN secret. One Claude headless session per run
 # iterates over every target repo and generates a combined markdown report.
 #
-# Schedule (all times UTC):
-#   Sunday  06:00  →  dependabot task (triage Dependabot PRs across all repos)
-#   Monday  07:00  →  status task    (health check all repos, create issue if CRITICAL)
+# Schedule: none since 2026-12-04 — manual dispatch only. The nightly local
+# health-guardian job checks the whole fleet and writes one maintenance inbox,
+# so the weekly runs here duplicated it and their CRITICAL issues went
+# unanswered (#28, #35). To bring the schedule back, restore:
+#   schedule:
+#     - cron: "0 6 * * 0" # Sunday  06:00 UTC — Dependabot triage
+#     - cron: "0 7 * * 1" # Monday  07:00 UTC — Health status check
+# The task resolution below still maps those two crons to their tasks.
 #
 # ─── Secrets (set in docdyhr/.github repo settings) ──────────────────────────
 #   CLAUDE_CODE_OAUTH_TOKEN — Claude subscription token from `claude setup-token`
@@ -30,10 +35,6 @@
 name: Claude Maintenance Orchestrator
 
 on:
-  schedule:
-    - cron: "0 6 * * 0" # Sunday  06:00 UTC — Dependabot triage
-    - cron: "0 7 * * 1" # Monday  07:00 UTC — Health status check
-
   workflow_dispatch:
     inputs:
       tasks:
