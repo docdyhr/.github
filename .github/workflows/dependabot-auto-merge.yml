@@ -8,6 +8,9 @@
 #   anything else (minor prod/indirect, unknown
 #   level, a package in hold-packages)          → left for review
 #
+# It does not approve. On a branch that requires an approving review, the
+# auto-merge it enables waits for a person's approval.
+#
 # Auto-merge waits for the base branch's required status checks. `gh pr merge
 # --auto` merges AT ONCE when the PR is already CLEAN, HAS_HOOKS or UNSTABLE
 # (gh's isImmediatelyMergeable), so on a branch with no required checks it
@@ -18,7 +21,7 @@
 # Caller (copy workflow-templates/caller-dependabot-auto-merge.yml):
 #
 #   on:
-#     pull_request_target:
+#     pull_request:
 #       types: [opened, synchronize, reopened]
 #   permissions: {}
 #   jobs:
@@ -34,17 +37,25 @@
 # one required status check on the default branch. Without "Allow auto-merge"
 # the merge step fails red, which is the intended signal.
 #
-# Security: pull_request_target runs with a write token, so this workflow
-# never checks out or runs code from the PR. PR-controlled strings (title,
-# dependency names) reach the scripts only through env variables, never
-# through ${{ }} expansion inside `run:`. No secrets are needed or read.
+# Trigger: `pull_request`. A same-repo Dependabot PR's run gets the write
+# permissions the caller declares (a fork PR's token stays read-only, and the
+# job skips anything not opened by dependabot[bot]). `pull_request_target`
+# also works, but since 2026-12-02 GitHub blocks it by default on public
+# repositories unless an Actions event policy allows it.
+#
+# Security: the job has a write token, so this workflow never checks out or
+# runs code from the PR. PR-controlled strings (title, dependency names) reach
+# the scripts only through env variables, never through ${{ }} expansion
+# inside `run:`. No secrets are needed or read.
 #
 # Requirement-range updates (`>=a,<b` in constraints/requirements files):
 # fetch-metadata reads previous-version from the range string and can report
 # semver-major for a patch. For a single-dependency, single-file PR whose
 # previous version is a range, the level is derived from the bounds in the
-# PR title instead; a changed upper bound counts as major. (Ported from
-# versiontracker's native workflow.)
+# PR title instead; a changed upper bound counts as major. When the title
+# can't be read, a fetch-metadata major stays major (labelled) and any other
+# level becomes unknown (review). (Ported from versiontracker's native
+# workflow; tests in .github/tests/dependabot-auto-merge/.)
 
 name: Dependabot auto-merge (reusable)
 
@@ -104,10 +115,10 @@ jobs:
           EVENT: ${{ github.event_name }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
-          if [ "$EVENT" != pull_request_target ]; then
-            echo "::error::Call this workflow from pull_request_target (got '$EVENT'). Dependabot's pull_request runs get a read-only token and cannot merge."
-            exit 1
-          fi
+          case "$EVENT" in
+            pull_request|pull_request_target) ;;
+            *) echo "::error::Call this workflow from pull_request (or pull_request_target), got '$EVENT'."; exit 1 ;;
+          esac
           if [ "$HEAD_REPO" != "$GH_REPO" ]; then
             echo "::error::PR head is in $HEAD_REPO, not $GH_REPO; refusing."
             exit 1
@@ -131,8 +142,10 @@ jobs:
           lc() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]'; }
 
           n=$(printf '%s' "${DEPS_JSON:-[]}" | jq 'length')
-          # one line per dependency: name <TAB> type <TAB> level <TAB> previous version
-          rows=$(printf '%s' "${DEPS_JSON:-[]}" | jq -r '.[] | [.dependencyName // "", .dependencyType // "", .updateType // "", .prevVersion // ""] | @tsv')
+          # One line per dependency: name, type, level, previous version, joined by
+          # the unit separator. Not tab: tab is IFS whitespace, so an empty field
+          # would collapse and shift the rest. Control characters are dropped.
+          rows=$(printf '%s' "${DEPS_JSON:-[]}" | jq -r '.[] | [.dependencyName, .dependencyType, .updateType, .prevVersion] | map((. // "") | tostring | gsub("[[:cntrl:]]"; "")) | join("\u001f")')
 
           # Requirement-range update: derive the level from the title's bounds
           # (single dependency, single file only; the title shows one range).
@@ -146,15 +159,13 @@ jobs:
             new_lo=$(printf '%s\n' "$new" | tr ',' '\n' | sed -n 's/^>=//p' | head -1)
             old_hi=$(printf '%s\n' "$old" | tr ',' '\n' | grep '^<' || true)
             new_hi=$(printf '%s\n' "$new" | tr ',' '\n' | grep '^<' || true)
-            # 9.1 and 9.1.0 are the same version: drop trailing .0 components
-            while case $old_lo in *.0) true ;; *) false ;; esac; do old_lo=${old_lo%.0}; done
-            while case $new_lo in *.0) true ;; *) false ;; esac; do new_lo=${new_lo%.0}; done
             if [ "$old_hi" != "$new_hi" ]; then echo "version-update:semver-major"; return; fi
-            if [ -z "$old_lo" ] || [ -z "$new_lo" ] || [ "$old_lo" = "$new_lo" ]; then echo ""; return; fi
+            if [ -z "$old_lo" ] || [ -z "$new_lo" ]; then echo ""; return; fi
             IFS=. read -r -a a <<< "$old_lo"
             IFS=. read -r -a b <<< "$new_lo"
+            # A missing component is 0, so 9.1 = 9.1.0 and 1.0 -> 1.0.1 is a patch.
             i=0
-            while [ "$i" -lt 10 ] && [ "${a[$i]:-}" = "${b[$i]:-}" ]; do i=$((i + 1)); done
+            while [ "$i" -lt 10 ] && [ "${a[$i]:-0}" = "${b[$i]:-0}" ]; do i=$((i + 1)); done
             case $i in
               0) echo "version-update:semver-major" ;;
               1) echo "version-update:semver-minor" ;;
@@ -166,12 +177,13 @@ jobs:
           IFS=',' read -r -a holds <<< "$HOLD"
           any_major=false; any_unknown=false; any_review=false; held=""
           table=""
-          while IFS=$'\t' read -r name type level prev; do
+          while IFS=$'\x1f' read -r name type level prev; do
             [ -n "$name" ] || continue
             if [ "$n" = 1 ] && grep -q '[<>=~^,*| ]' <<< "$prev"; then
               derived=$(derive_range_level)
               echo "Range update: fetch-metadata level '${level:-none}', derived '${derived:-unknown}' from title"
-              level=$derived
+              # Unreadable title: keep a major (it gets the label), else unknown.
+              if [ -n "$derived" ] || [ "$level" != version-update:semver-major ]; then level=$derived; fi
             fi
             for h in "${holds[@]}"; do
               if [ -n "$(lc "$h")" ] && [ "$(lc "$h")" = "$(lc "$name")" ]; then held="${held:+$held, }$name"; fi
@@ -216,7 +228,8 @@ jobs:
           set -euo pipefail
           enc=$(jq -rn --arg b "$BASE_REF" '$b|@uri')
           # Classic protection: the branch endpoint's summary is readable with contents: read.
-          classic=$(gh api "repos/$GH_REPO/branches/$enc" --jq '[.protection.required_status_checks.contexts // [] | .[]] | join(", ")')
+          # enforcement_level "off" means the listed contexts are not enforced.
+          classic=$(gh api "repos/$GH_REPO/branches/$enc" --jq '.protection.required_status_checks // {} | if (.enforcement_level // "off") == "off" then "" else (.contexts // [] | join(", ")) end')
           # Rulesets: active rules for the branch.
           rules=$(gh api "repos/$GH_REPO/rules/branches/$enc" --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context] | join(", ")')
           checks="${classic}${classic:+${rules:+, }}${rules}"
@@ -242,8 +255,10 @@ jobs:
           gh pr view "$PR_URL" --json autoMergeRequest,state --jq '"state=\(.state) auto-merge=\(.autoMergeRequest.mergeMethod // "none")"'
 
       - name: Disable stale auto-merge
-        # A PR Dependabot updated to a bigger bump keeps auto-merge from an earlier run.
-        if: steps.classify.outputs.decision != 'merge' || steps.guard.outputs.ok != 'true'
+        # A PR Dependabot updated to a bigger bump keeps auto-merge from an earlier
+        # run. Runs after a failed step too (e.g. fetch-metadata refusing a
+        # non-Dependabot commit), so an earlier enablement never survives an error.
+        if: ${{ !cancelled() && (steps.classify.outputs.decision != 'merge' || steps.guard.outputs.ok != 'true') }}
         run: |
           set -euo pipefail
           on=$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')

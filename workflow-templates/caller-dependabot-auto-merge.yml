@@ -6,14 +6,18 @@
 # Before adding it: turn on Settings → General → "Allow auto-merge", and make
 # sure main has at least one required status check. Without one the workflow
 # refuses to enable auto-merge, because `gh pr merge --auto` would merge at once.
+# It never approves: where main requires a review, a person still approves.
 #
 # Inputs and defaults:
 #   https://github.com/docdyhr/.github/blob/main/.github/workflows/dependabot-auto-merge.yml
 
 name: Dependabot auto-merge
 
+# pull_request, not pull_request_target: a same-repo Dependabot PR gets the
+# write permissions declared below, and since 2026-12-02 GitHub blocks
+# pull_request_target on public repositories unless an event policy allows it.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, synchronize, reopened]
 
 permissions: {}
