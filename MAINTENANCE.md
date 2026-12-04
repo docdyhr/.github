@@ -18,6 +18,7 @@ Consumer repos carry only a thin caller (≤ 60 lines). To deploy an improvement
 |---|---|---|
 | `claude-dependabot-merge.yml` | Headless Claude Dependabot auto-merge. Callers on 2026-10-26: pigame and mac-diagnostics (see below); for the current list, run the inventory under Re-tagging | v1 |
 | `claude-status-check.yml` | Repo health check (PRs, CI, issues, alerts, branches). Callers on 2026-10-26: pigame and mac-diagnostics (see below); for the current list, run the inventory under Re-tagging | v1 |
+| `dependabot-auto-merge.yml` | Native Dependabot auto-merge (no Claude): `gh pr merge --auto` for patch and minor dev-dependency updates, `needs-human` label for majors, refuses on a base branch with no required status check. Replaces the per-repo native workflows (2026-12-04) | v1 |
 
 Caller templates for new consumers: `workflow-templates/`
 

@@ -1,0 +1,277 @@
+# REUSABLE WORKFLOW — native Dependabot auto-merge, no Claude.
+#
+# GitHub merges routine Dependabot PRs; a person (or Claude) handles the rest.
+#
+#   semver-patch (any dependency type)          → enable auto-merge
+#   semver-minor, every minor dep a dev dep     → enable auto-merge (input minor-dev)
+#   semver-major                                → add the `needs-human` label
+#   anything else (minor prod/indirect, unknown
+#   level, a package in hold-packages)          → left for review
+#
+# Auto-merge waits for the base branch's required status checks. `gh pr merge
+# --auto` merges AT ONCE when the PR is already CLEAN, HAS_HOOKS or UNSTABLE
+# (gh's isImmediatelyMergeable), so on a branch with no required checks it
+# would merge before CI ran. This workflow therefore refuses to enable
+# auto-merge when the base branch has no required status check (classic
+# branch protection or an active ruleset), unless require-checks is false.
+#
+# Caller (copy workflow-templates/caller-dependabot-auto-merge.yml):
+#
+#   on:
+#     pull_request_target:
+#       types: [opened, synchronize, reopened]
+#   permissions: {}
+#   jobs:
+#     auto-merge:
+#       if: github.event.pull_request.user.login == 'dependabot[bot]'
+#       uses: docdyhr/.github/.github/workflows/dependabot-auto-merge.yml@v1
+#       permissions:
+#         contents: write        # merge
+#         pull-requests: write   # enable/disable auto-merge, add the label
+#         issues: write          # create the label when the repo lacks it
+#
+# Repo prerequisites: Settings → General → "Allow auto-merge" on, and at least
+# one required status check on the default branch. Without "Allow auto-merge"
+# the merge step fails red, which is the intended signal.
+#
+# Security: pull_request_target runs with a write token, so this workflow
+# never checks out or runs code from the PR. PR-controlled strings (title,
+# dependency names) reach the scripts only through env variables, never
+# through ${{ }} expansion inside `run:`. No secrets are needed or read.
+#
+# Requirement-range updates (`>=a,<b` in constraints/requirements files):
+# fetch-metadata reads previous-version from the range string and can report
+# semver-major for a patch. For a single-dependency, single-file PR whose
+# previous version is a range, the level is derived from the bounds in the
+# PR title instead; a changed upper bound counts as major. (Ported from
+# versiontracker's native workflow.)
+
+name: Dependabot auto-merge (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      merge-method:
+        description: "squash | merge | rebase"
+        type: string
+        default: squash
+      minor-dev:
+        description: "Also auto-merge semver-minor updates when every minor-updated dependency is direct:development"
+        type: boolean
+        default: true
+      hold-packages:
+        description: "Comma-separated package names never auto-merged (whole-name, case-insensitive match). Default ruff: compare `ruff check --statistics` with main first (CLAUDE.md)"
+        type: string
+        default: ruff
+      major-label:
+        description: "Label added to semver-major updates"
+        type: string
+        default: needs-human
+      require-checks:
+        description: "Refuse to enable auto-merge when the base branch has no required status check"
+        type: boolean
+        default: true
+    outputs:
+      decision:
+        description: "merge | major | review | blocked"
+        value: ${{ jobs.auto-merge.outputs.decision }}
+
+jobs:
+  auto-merge:
+    name: Dependabot auto-merge
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    concurrency:
+      group: dependabot-auto-merge-${{ github.repository }}-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    outputs:
+      decision: ${{ steps.final.outputs.decision }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR_URL: ${{ github.event.pull_request.html_url }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      BASE_REF: ${{ github.event.pull_request.base.ref }}
+
+    steps:
+      - name: Check trigger
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          if [ "$EVENT" != pull_request_target ]; then
+            echo "::error::Call this workflow from pull_request_target (got '$EVENT'). Dependabot's pull_request runs get a read-only token and cannot merge."
+            exit 1
+          fi
+          if [ "$HEAD_REPO" != "$GH_REPO" ]; then
+            echo "::error::PR head is in $HEAD_REPO, not $GH_REPO; refusing."
+            exit 1
+          fi
+
+      - name: Fetch Dependabot metadata
+        id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ github.token }}
+
+      - name: Classify update
+        id: classify
+        env:
+          DEPS_JSON: ${{ steps.meta.outputs.updated-dependencies-json }}
+          TITLE: ${{ github.event.pull_request.title }}
+          HOLD: ${{ inputs.hold-packages }}
+          MINOR_DEV: ${{ inputs.minor-dev }}
+        run: |
+          set -euo pipefail
+          lc() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]'; }
+
+          n=$(printf '%s' "${DEPS_JSON:-[]}" | jq 'length')
+          # one line per dependency: name <TAB> type <TAB> level <TAB> previous version
+          rows=$(printf '%s' "${DEPS_JSON:-[]}" | jq -r '.[] | [.dependencyName // "", .dependencyType // "", .updateType // "", .prevVersion // ""] | @tsv')
+
+          # Requirement-range update: derive the level from the title's bounds
+          # (single dependency, single file only; the title shows one range).
+          derive_range_level() {
+            local old new old_lo new_lo old_hi new_hi nfiles i
+            nfiles=$(gh pr diff "$PR_URL" --name-only | grep -c . || true)
+            old=$(printf '%s' "$TITLE" | sed -nE 's/.* requirement from ([^ ]+) to ([^ ]+)( in .*)?$/\1/p')
+            new=$(printf '%s' "$TITLE" | sed -nE 's/.* requirement from ([^ ]+) to ([^ ]+)( in .*)?$/\2/p')
+            if [ "$nfiles" != 1 ] || [ -z "$old" ] || [ -z "$new" ]; then echo ""; return; fi
+            old_lo=$(printf '%s\n' "$old" | tr ',' '\n' | sed -n 's/^>=//p' | head -1)
+            new_lo=$(printf '%s\n' "$new" | tr ',' '\n' | sed -n 's/^>=//p' | head -1)
+            old_hi=$(printf '%s\n' "$old" | tr ',' '\n' | grep '^<' || true)
+            new_hi=$(printf '%s\n' "$new" | tr ',' '\n' | grep '^<' || true)
+            # 9.1 and 9.1.0 are the same version: drop trailing .0 components
+            while case $old_lo in *.0) true ;; *) false ;; esac; do old_lo=${old_lo%.0}; done
+            while case $new_lo in *.0) true ;; *) false ;; esac; do new_lo=${new_lo%.0}; done
+            if [ "$old_hi" != "$new_hi" ]; then echo "version-update:semver-major"; return; fi
+            if [ -z "$old_lo" ] || [ -z "$new_lo" ] || [ "$old_lo" = "$new_lo" ]; then echo ""; return; fi
+            IFS=. read -r -a a <<< "$old_lo"
+            IFS=. read -r -a b <<< "$new_lo"
+            i=0
+            while [ "$i" -lt 10 ] && [ "${a[$i]:-}" = "${b[$i]:-}" ]; do i=$((i + 1)); done
+            case $i in
+              0) echo "version-update:semver-major" ;;
+              1) echo "version-update:semver-minor" ;;
+              10) echo "" ;;
+              *) echo "version-update:semver-patch" ;;
+            esac
+          }
+
+          IFS=',' read -r -a holds <<< "$HOLD"
+          any_major=false; any_unknown=false; any_review=false; held=""
+          table=""
+          while IFS=$'\t' read -r name type level prev; do
+            [ -n "$name" ] || continue
+            if [ "$n" = 1 ] && grep -q '[<>=~^,*| ]' <<< "$prev"; then
+              derived=$(derive_range_level)
+              echo "Range update: fetch-metadata level '${level:-none}', derived '${derived:-unknown}' from title"
+              level=$derived
+            fi
+            for h in "${holds[@]}"; do
+              if [ -n "$(lc "$h")" ] && [ "$(lc "$h")" = "$(lc "$name")" ]; then held="${held:+$held, }$name"; fi
+            done
+            case "$level" in
+              version-update:semver-major) any_major=true ;;
+              version-update:semver-patch) ;;
+              version-update:semver-minor)
+                if [ "$MINOR_DEV" != true ] || [ "$type" != direct:development ]; then any_review=true; fi ;;
+              *) any_unknown=true ;;
+            esac
+            table="${table}| \`${name}\` | ${type:-?} | ${level#version-update:} | ${prev:-?} |"$'\n'
+          done <<< "$rows"
+
+          if [ "$n" = 0 ] || [ -z "$table" ]; then decision=review; reason="no dependency metadata"
+          elif $any_major; then decision=major; reason="semver-major update"
+          elif $any_unknown; then decision=review; reason="update level unknown"
+          elif [ -n "$held" ]; then decision=review; reason="held package: $held"
+          elif $any_review; then decision=review; reason="minor update outside development dependencies"
+          else decision=merge; reason="patch, or minor development-only"
+          fi
+
+          echo "Decision: $decision ($reason)"
+          echo "decision=$decision" >> "$GITHUB_OUTPUT"
+          echo "reason=$reason" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Dependabot auto-merge: $decision"
+            echo
+            echo "$reason"
+            echo
+            echo "| Dependency | Type | Level | From |"
+            echo "|---|---|---|---|"
+            printf '%s' "$table"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check required status checks
+        id: guard
+        if: steps.classify.outputs.decision == 'merge'
+        env:
+          REQUIRE: ${{ inputs.require-checks }}
+        run: |
+          set -euo pipefail
+          enc=$(jq -rn --arg b "$BASE_REF" '$b|@uri')
+          # Classic protection: the branch endpoint's summary is readable with contents: read.
+          classic=$(gh api "repos/$GH_REPO/branches/$enc" --jq '[.protection.required_status_checks.contexts // [] | .[]] | join(", ")')
+          # Rulesets: active rules for the branch.
+          rules=$(gh api "repos/$GH_REPO/rules/branches/$enc" --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context] | join(", ")')
+          checks="${classic}${classic:+${rules:+, }}${rules}"
+          echo "Required checks on $BASE_REF: ${checks:-none}"
+          if [ -z "$checks" ] && [ "$REQUIRE" = true ]; then
+            echo "::warning::$BASE_REF has no required status check, so 'gh pr merge --auto' would merge before CI. Auto-merge not enabled; add required checks (or pass require-checks: false)."
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "Not enabled: \`$BASE_REF\` has no required status check." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+            echo "Required checks: ${checks:-none (require-checks: false)}" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Enable auto-merge
+        if: steps.classify.outputs.decision == 'merge' && steps.guard.outputs.ok == 'true'
+        env:
+          METHOD: ${{ inputs.merge-method }}
+        run: |
+          set -euo pipefail
+          case "$METHOD" in squash|merge|rebase) ;; *) echo "::error::merge-method must be squash, merge or rebase (got '$METHOD')"; exit 1 ;; esac
+          # --match-head-commit: only the commit that was classified may merge.
+          gh pr merge --auto "--$METHOD" --match-head-commit "$HEAD_SHA" "$PR_URL"
+          gh pr view "$PR_URL" --json autoMergeRequest,state --jq '"state=\(.state) auto-merge=\(.autoMergeRequest.mergeMethod // "none")"'
+
+      - name: Disable stale auto-merge
+        # A PR Dependabot updated to a bigger bump keeps auto-merge from an earlier run.
+        if: steps.classify.outputs.decision != 'merge' || steps.guard.outputs.ok != 'true'
+        run: |
+          set -euo pipefail
+          on=$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')
+          if [ "$on" = true ]; then
+            gh pr merge --disable-auto "$PR_URL"
+            echo "Auto-merge was enabled; disabled it." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Label major update
+        if: steps.classify.outputs.decision == 'major'
+        env:
+          LABEL: ${{ inputs.major-label }}
+        run: |
+          set -euo pipefail
+          [ -n "$LABEL" ] || { echo "major-label is empty; not labelling."; exit 0; }
+          enc=$(jq -rn --arg l "$LABEL" '$l|@uri')
+          if ! gh api "repos/$GH_REPO/labels/$enc" --silent 2>/dev/null; then
+            gh label create "$LABEL" --color B60205 --description "Needs a human decision (e.g. a semver-major Dependabot update)"
+          fi
+          gh pr edit "$PR_URL" --add-label "$LABEL"
+
+      - name: Result
+        id: final
+        env:
+          DECISION: ${{ steps.classify.outputs.decision }}
+          GUARD: ${{ steps.guard.outputs.ok }}
+        run: |
+          d=$DECISION
+          if [ "$d" = merge ] && [ "$GUARD" != true ]; then d=blocked; fi
+          echo "decision=$d" >> "$GITHUB_OUTPUT"
+          echo "Final: $d"
