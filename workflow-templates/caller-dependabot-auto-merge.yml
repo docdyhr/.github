@@ -1,0 +1,36 @@
+# Caller template for dependabot-auto-merge.yml reusable workflow.
+# Copy to .github/workflows/dependabot-auto-merge.yml in your repo.
+#
+# Patch updates (and minor updates of development dependencies) get
+# auto-merge; majors get the `needs-human` label; the rest wait for review.
+# Before adding it: turn on Settings → General → "Allow auto-merge", and make
+# sure main has at least one required status check. Without one the workflow
+# refuses to enable auto-merge, because `gh pr merge --auto` would merge at once.
+# It never approves: where main requires a review, a person still approves.
+#
+# Inputs and defaults:
+#   https://github.com/docdyhr/.github/blob/main/.github/workflows/dependabot-auto-merge.yml
+
+name: Dependabot auto-merge
+
+# pull_request, not pull_request_target: a same-repo Dependabot PR gets the
+# write permissions declared below, and since 2026-12-02 GitHub blocks
+# pull_request_target on public repositories unless an event policy allows it.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  auto-merge:
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    uses: docdyhr/.github/.github/workflows/dependabot-auto-merge.yml@v1
+    permissions:
+      contents: write # merge
+      pull-requests: write # enable/disable auto-merge, add the label
+      issues: write # create the label if the repo lacks it
+    # with:
+    #   hold-packages: "ruff"   # default; comma-separated, never auto-merged
+    #   minor-dev: true         # default
+    #   merge-method: squash    # default
