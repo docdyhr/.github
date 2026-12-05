@@ -8,8 +8,13 @@
 # refuses to enable auto-merge, because `gh pr merge --auto` would merge at once.
 # It never approves: where main requires a review, a person still approves.
 #
+# Pinned to the full commit SHA of tag v1.1.0, not @v1: the v1 tag predates
+# this workflow, so `@v1` fails to start. If this repo's dependabot.yml covers
+# the github-actions ecosystem, Dependabot proposes the SHA and the `# v1.x.y`
+# comment together; otherwise update both by hand.
+#
 # Inputs and defaults:
-#   https://github.com/docdyhr/.github/blob/main/.github/workflows/dependabot-auto-merge.yml
+#   https://github.com/docdyhr/.github/blob/v1.1.0/.github/workflows/dependabot-auto-merge.yml
 
 name: Dependabot auto-merge
 
@@ -25,7 +30,7 @@ permissions: {}
 jobs:
   auto-merge:
     if: github.event.pull_request.user.login == 'dependabot[bot]'
-    uses: docdyhr/.github/.github/workflows/dependabot-auto-merge.yml@v1
+    uses: docdyhr/.github/.github/workflows/dependabot-auto-merge.yml@ca78f0c66dd7eeb0d0ad1063e58bbb4ee3fae008 # v1.1.0
     permissions:
       contents: write # merge
       pull-requests: write # enable/disable auto-merge, add the label
