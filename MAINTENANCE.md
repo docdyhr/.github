@@ -12,13 +12,15 @@ uses: docdyhr/.github/.github/workflows/<name>.yml@v1
 
 Consumer repos carry only a thin caller (≤ 60 lines). To deploy an improvement to all consumers, push to this repo and re-tag `v1`.
 
+Exception: `dependabot-auto-merge.yml` is newer than the `v1` tag, so its callers pin the full commit SHA of the semver tag `v1.1.0`, with a `# v1.1.0` comment (see `workflow-templates/caller-dependabot-auto-merge.yml`). Where a caller repo's `dependabot.yml` covers the `github-actions` ecosystem, Dependabot proposes the SHA and the comment together; elsewhere, edit both by hand. A new release of it gets a new `v1.x.y` tag; an existing `v1.x.y` tag is never moved.
+
 ## Reusable workflows
 
 | Workflow | Purpose | Tag |
 |---|---|---|
 | `claude-dependabot-merge.yml` | Headless Claude Dependabot auto-merge. Callers on 2026-10-26: pigame and mac-diagnostics (see below); for the current list, run the inventory under Re-tagging | v1 |
 | `claude-status-check.yml` | Repo health check (PRs, CI, issues, alerts, branches). Callers on 2026-10-26: pigame and mac-diagnostics (see below); for the current list, run the inventory under Re-tagging | v1 |
-| `dependabot-auto-merge.yml` | Native Dependabot auto-merge (no Claude): `gh pr merge --auto` for patch and minor dev-dependency updates, `needs-human` label for majors, review for the rest. Never approves; refuses on a base branch with no required status check. Succeeds the per-repo native workflows (2026-12-04), which ran on `pull_request_target` and stopped starting on public repos when GitHub began blocking that event on 2026-12-02 | v1 |
+| `dependabot-auto-merge.yml` | Native Dependabot auto-merge (no Claude): `gh pr merge --auto` for patch and minor dev-dependency updates, `needs-human` label for majors, review for the rest. Never approves; refuses on a base branch with no required status check. Succeeds the per-repo native workflows (2026-12-04), which ran on `pull_request_target` and stopped starting on public repos when GitHub began blocking that event on 2026-12-02 | v1.1.0 (SHA pin) |
 
 Caller templates for new consumers: `workflow-templates/`
 
@@ -53,6 +55,8 @@ git push -f origin v1
 ```
 
 All consumers pick up the change automatically on next run — no PR required.
+
+Except `dependabot-auto-merge.yml`: its callers pin a commit SHA, so re-tagging `v1` does not reach them. Release it as a new `v1.x.y` tag at the merged commit; each caller then moves through a Dependabot `github-actions` PR, or a hand edit where Dependabot does not cover that ecosystem. A new `GITHUB_TOKEN` scope still goes into every caller before the new tag, as below.
 
 To see who the consumers are, run the inventory (owner's local tooling) instead of keeping a list here. A hand-written list was wrong twice: on 2026-10-21 ("all 3 consumers") and again on 2026-10-23, when mac-diagnostics was missing:
 

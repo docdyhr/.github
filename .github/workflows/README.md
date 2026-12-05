@@ -22,11 +22,12 @@ jobs:
 - **Always pin to a tag** (`@v1`, `@v2`, ...), never a branch.
 - Re-tagging is force-push to a tag — audit-logged, but trustworthy because only repo admins can do it.
 - Pinning to `@main` gives anyone with write access to this repo silent code execution on every consumer's runner. Never do this.
+- **Exception, `dependabot-auto-merge.yml`:** it is newer than `v1`, so `@v1` fails to start. Callers pin the full commit SHA of the tag `v1.1.0` with a `# v1.1.0` comment, as in `workflow-templates/caller-dependabot-auto-merge.yml`. Where a caller repo's `dependabot.yml` covers the `github-actions` ecosystem, Dependabot proposes the SHA and the comment together; elsewhere, edit both by hand. New releases get a new `v1.x.y` tag; an existing `v1.x.y` tag is never moved.
 
 ## Versioning
 
 - `v1`: stable, breaking changes go to `v2`.
-- Minor improvements and bug fixes re-tag `v1` to the new commit (consumers pick them up automatically).
+- Minor improvements and bug fixes re-tag `v1` to the new commit (consumers pick them up automatically). Except `dependabot-auto-merge.yml`, whose callers pin a SHA: release it as a new `v1.x.y` tag (see Pinning rules).
 - Breaking input/secret changes get a new major tag (`v2`) and consumers migrate when ready.
 
 ## Workflows available
@@ -39,7 +40,7 @@ jobs:
 | `security-scan.yml` | Python security: Bandit SAST + pip-audit dependency audit + hardcoded-secrets grep | `v1` |
 | `security.yml` | Trivy filesystem scan (vulns + secrets); SARIF → Code Scanning | `v1` |
 | `codeql.yml` | GitHub CodeQL static analysis; SARIF → Code Scanning | `v1` |
-| `dependabot-auto-merge.yml` | Native Dependabot auto-merge, no Claude. Patch updates and minor updates of development dependencies get `gh pr merge --auto`; majors get `needs-human`; minor production updates, unknown levels and `hold-packages` (default `ruff`) wait for review. It never approves, and refuses when the base branch has no required status check. Callers trigger on `pull_request` (`workflow-templates/caller-dependabot-auto-merge.yml`) and grant `contents`, `pull-requests` and `issues: write`. Tests: `.github/tests/dependabot-auto-merge/` | `v1` |
+| `dependabot-auto-merge.yml` | Native Dependabot auto-merge, no Claude. Patch updates and minor updates of development dependencies get `gh pr merge --auto`; majors get `needs-human`; minor production updates, unknown levels and `hold-packages` (default `ruff`) wait for review. It never approves, and refuses when the base branch has no required status check. Callers trigger on `pull_request` (`workflow-templates/caller-dependabot-auto-merge.yml`) and grant `contents`, `pull-requests` and `issues: write`. Tests: `.github/tests/dependabot-auto-merge/` | `v1.1.0` (SHA pin) |
 | `claude-maintenance-orchestrator.yml` | Cross-repo scheduled orchestrator — runs health checks and Dependabot triage across all T1+T2 repos from this repo; manual dispatch only since 2026-12-04 | — |
 
 `claude-maintenance-orchestrator.yml` is not a reusable workflow — it runs directly from this repo via `workflow_dispatch` (its `schedule:` was removed on 2026-12-04: the nightly local health-guardian job covers the fleet). It requires the `GH_ORG_TOKEN` secret: a fine-grained PAT for all target repos with read-only Contents, Pull requests, Issues, Actions, Commit statuses and Dependabot alerts. Claude runs on the Claude subscription through the `CLAUDE_CODE_OAUTH_TOKEN` secret (create it with `claude setup-token`), never an API key. Pre-flight fails fast if `CLAUDE_CODE_OAUTH_TOKEN` is missing or malformed or a set `GH_ORG_TOKEN` is rejected, and a status run fails if no repo returned data.
